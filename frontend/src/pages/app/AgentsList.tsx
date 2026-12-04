@@ -17,6 +17,7 @@ export default function AgentsList() {
   const { data: agents, error, loading, reload } = useResource(
     () => api.agents(PAGE_SIZE, page * PAGE_SIZE),
     [workspace.current?.id, page],
+    { cacheKey: `agents:page:${page}` },
   );
   const canCreate = workspace.current?.role !== 'viewer';
 

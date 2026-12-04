@@ -25,6 +25,7 @@ export default function Evaluations() {
   const { data, error, loading, reload } = useResource(
     () => api.evaluations(PAGE_SIZE, page * PAGE_SIZE),
     [workspace.current?.id, page],
+    { cacheKey: `evaluations:page:${page}` },
   );
   const [query, setQuery] = useState('');
 

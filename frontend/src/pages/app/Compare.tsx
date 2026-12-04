@@ -11,7 +11,7 @@ import { api } from '@/lib/api';
 
 export default function Compare() {
   const [params, setParams] = useSearchParams();
-  const agents = useResource(() => api.agents(), []);
+  const agents = useResource(() => api.agents(), [], { cacheKey: 'agents' });
 
   const comparable = useMemo(
     () => (agents.data ?? []).map((a) => ({ ...a,

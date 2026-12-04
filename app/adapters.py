@@ -11,6 +11,7 @@ import json
 import os
 import re
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -43,15 +44,28 @@ class HttpAgentAdapter(AgentAdapter):
         from .network_security import validate_agent_endpoint
 
         self.url, self.headers = validate_agent_endpoint(url), headers or {}
+        self._client: httpx.AsyncClient | None = None
 
     async def next_action(self, messages, tools):
-        # Redirects are deliberately disabled. A public URL redirecting into a
-        # metadata/private address is the classic SSRF bypass.
-        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-            response = await client.post(self.url, json={"messages": messages, "tools": tools},
-                                         headers=self.headers)
-            response.raise_for_status()
-            return response.json()
+        from .network_security import pinned_request
+
+        # Checked again for every call, and the connection goes to the address
+        # that passed the check rather than to whatever the name resolves to next.
+        target, host_headers, extensions = pinned_request(self.url)
+        if self._client is None:
+            # Redirects are deliberately disabled. A public URL redirecting into a
+            # metadata/private address is the classic SSRF bypass.
+            self._client = httpx.AsyncClient(timeout=30, follow_redirects=False)
+        response = await self._client.post(
+            target, json={"messages": messages, "tools": tools},
+            headers={**self.headers, **host_headers}, extensions=extensions)
+        response.raise_for_status()
+        return response.json()
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.aclose()
 
 
 class ScriptedAdapter(AgentAdapter):
@@ -236,6 +250,23 @@ class LLMAgentAdapter(AgentAdapter):
         self.max_input_tokens = int(os.getenv("LLM_MAX_INPUT_TOKENS", "16000"))
         self.max_output_tokens = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "2048"))
         self.usage = {"input_tokens": 0, "output_tokens": 0}
+        self._client: httpx.AsyncClient | None = None
+
+    @asynccontextmanager
+    async def _session(self, timeout: float):
+        """One connection pool for the whole run.
+
+        A client per model call paid a TLS handshake on every turn of every
+        scenario. The run closes it through `aclose`.
+        """
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=timeout)
+        yield self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.aclose()
 
     @staticmethod
     def _schema(tools: dict[str, dict]) -> list[dict]:
@@ -406,7 +437,7 @@ class LLMAgentAdapter(AgentAdapter):
         self.validate_configuration()
 
         request_timeout = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "15"))
-        async with httpx.AsyncClient(timeout=request_timeout) as client:
+        async with self._session(request_timeout) as client:
             response = None
             body = None
             unavailable: set[str] = set()

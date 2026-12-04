@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import hashlib
+import logging
 import os
 
 import httpx
@@ -19,6 +20,9 @@ from .models import (
     Workspace,
     now,
 )
+
+
+logger = logging.getLogger("aegis.notifications")
 
 
 def notifications_available() -> bool:
@@ -126,6 +130,7 @@ def send_evaluation_notification(evaluation_id: str, workspace_id: str) -> bool:
             result_error = None
         except Exception as exc:  # delivery must never turn a completed run into a failed run
             provider_id = ""
+            logger.warning("completion email for %s failed: %s", evaluation_id, exc)
             result_error = f"{type(exc).__name__}: {exc}"[:1000]
 
         delivery = db.get(NotificationDelivery, delivery.id)
@@ -148,3 +153,43 @@ def send_evaluation_notification(evaluation_id: str, workspace_id: str) -> bool:
         return not result_error
     finally:
         db.close()
+
+
+def send_invitation_email(destination: str, invite_url: str,
+                          organization_name: str, role: str) -> bool:
+    """Email a workspace invitation. Returns False when it could not be sent.
+
+    The caller always has the link to hand over manually, so a failed or
+    unconfigured delivery is reported rather than raised.
+    """
+    if not notifications_available() or not invite_url.startswith("https://"):
+        return False
+    safe_org = html.escape(organization_name or "an Aegis workspace")
+    try:
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            json={
+                "from": os.environ["RESEND_FROM_EMAIL"],
+                "to": [destination],
+                "subject": f"You have been invited to {organization_name or 'Aegis'}",
+                "html": (
+                    "<div style='font-family:Arial,sans-serif;max-width:560px'>"
+                    f"<h1>Join {safe_org} on Aegis</h1>"
+                    f"<p>You were invited as <strong>{html.escape(role)}</strong>.</p>"
+                    f"<p><a href='{html.escape(invite_url)}'>Accept the invitation</a></p>"
+                    "<p style='color:#667085'>The link expires in 7 days. If you were "
+                    "not expecting it, ignore this message.</p></div>"
+                ),
+            },
+            headers={
+                "Authorization": f"Bearer {os.environ['RESEND_API_KEY']}",
+                "Idempotency-Key": "invite-" + hashlib.sha256(
+                    invite_url.encode()).hexdigest()[:32],
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        return True
+    except Exception:  # noqa: BLE001 - the inviter still gets the link to share
+        logger.exception("invitation email could not be sent")
+        return False

@@ -13,9 +13,9 @@ import { buttonPrimary, buttonSecondary, card, sectionTitle } from '@/lib/ui';
 
 export default function AppHome() {
   const workspace = useWorkspace();
-  const agents = useResource(() => api.agents(), []);
-  const dashboard = useResource(() => api.dashboard(), []);
-  const evaluations = useResource(() => api.evaluations(), []);
+  const agents = useResource(() => api.agents(), [], { cacheKey: 'agents' });
+  const dashboard = useResource(() => api.dashboard(), [], { cacheKey: 'dashboard' });
+  const evaluations = useResource(() => api.evaluations(), [], { cacheKey: 'evaluations' });
 
   const loading = agents.loading || dashboard.loading || evaluations.loading;
   const error = agents.error ?? dashboard.error ?? evaluations.error;

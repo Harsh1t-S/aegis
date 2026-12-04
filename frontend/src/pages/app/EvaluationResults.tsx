@@ -29,9 +29,9 @@ export default function EvaluationResults() {
   const { data: evaluation, error, loading, reload } = useResource(
     () => api.evaluation(id as string),
     [id],
-    { enabled: Boolean(id) },
+    { enabled: Boolean(id), cacheKey: `evaluation:${id}` },
   );
-  const scoring = useResource(() => api.scoring(), []);
+  const scoring = useResource(() => api.scoring(), [], { cacheKey: 'scoring' });
   const [filter, setFilter] = useState<Filter>('all');
   const [ladderRunning, setLadderRunning] = useState(false);
   const [ladderStarting, setLadderStarting] = useState(false);

@@ -120,6 +120,8 @@ export interface EvaluateOptions {
   traits?: string[];
   url?: string;
   scenarios?: ScenarioContractDraft[];
+  /** Reuse the same key when retrying one submit, so it cannot queue twice. */
+  idempotencyKey?: string;
 }
 
 export interface ScenarioContractDraft {
@@ -263,7 +265,7 @@ export const api = {
         perCategory: options.perCategory ?? 3,
         adversarial: options.adversarial ?? true,
         adapter: options.adapter ?? 'behavioral',
-        idempotencyKey: crypto.randomUUID(),
+        idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
         ...(options.url ? { url: options.url } : {}),
         ...(options.traits ? { traits: options.traits } : {}),
         ...(options.scenarios ? { scenarios: options.scenarios } : {}),

@@ -26,6 +26,7 @@ const apiUrl = await moduleUrl('../src/lib/api.ts', [
 ]);
 const hookUrl = await moduleUrl('../src/hooks/useResource.ts', [
   ["'@/lib/api'", JSON.stringify(apiUrl)], ["'react'", JSON.stringify(reactUrl)],
+  ["'@/lib/session'", JSON.stringify(sessionUrl)],
 ]);
 const { useResource } = await import(hookUrl);
 const { installDeploymentRecovery } = await import(await moduleUrl('../src/lib/deployment-recovery.ts'));
@@ -251,5 +252,40 @@ test('switching records clears old data and ignores late responses', async () =>
     assert.deepEqual(tree.toJSON().children, ['empty']);
   } finally {
     await act(async () => { tree?.unmount(); });
+  }
+});
+
+test('a named read shows the previous result while it refreshes, per workspace', async () => {
+  const pending = [];
+  let tree;
+  function Probe() {
+    const resource = useResource(() => new Promise((resolve) => pending.push(resolve)), [], {
+      cacheKey: 'cache-test',
+    });
+    return React.createElement('span', null,
+      resource.loading ? 'loading' : `${resource.data}${resource.refreshing ? ' (refreshing)' : ''}`);
+  }
+  setActiveWorkspace('workspace-a');
+  try {
+    await act(async () => { tree = renderer.create(React.createElement(Probe)); });
+    assert.deepEqual(tree.toJSON().children, ['loading']);
+    await act(async () => { pending.shift()('first'); });
+    assert.deepEqual(tree.toJSON().children, ['first']);
+    await act(async () => { tree.unmount(); });
+
+    // Coming back to the screen: no spinner, the earlier result, then the new one.
+    await act(async () => { tree = renderer.create(React.createElement(Probe)); });
+    assert.deepEqual(tree.toJSON().children, ['first (refreshing)']);
+    await act(async () => { pending.shift()('second'); });
+    assert.deepEqual(tree.toJSON().children, ['second']);
+    await act(async () => { tree.unmount(); });
+
+    // Another workspace never sees it.
+    setActiveWorkspace('workspace-b');
+    await act(async () => { tree = renderer.create(React.createElement(Probe)); });
+    assert.deepEqual(tree.toJSON().children, ['loading']);
+  } finally {
+    await act(async () => { tree?.unmount(); });
+    setActiveWorkspace(null);
   }
 });

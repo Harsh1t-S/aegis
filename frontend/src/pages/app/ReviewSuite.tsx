@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { buttonPrimary, card } from '@/lib/ui';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Loader2, Play, Trash2 } from 'lucide-react';
@@ -43,6 +43,10 @@ export default function ReviewSuite() {
   const billing = useResource(() => api.billing(), [id], { enabled: Boolean(agent.data) });
   const [rows, setRows] = useState<ReviewRow[] | null>(null);
   const [starting, setStarting] = useState(false);
+  // One key per version of the reviewed suite: retrying the same submit cannot
+  // queue it twice, and editing the suite makes it a new submit.
+  const submitKey = useRef(crypto.randomUUID());
+  useEffect(() => { submitKey.current = crypto.randomUUID(); }, [rows]);
 
   useEffect(() => {
     if (!preview.data) return;
@@ -77,6 +81,7 @@ export default function ReviewSuite() {
       }));
       const created = await api.evaluate(agent.data.id, {
         ...defaults,
+        idempotencyKey: submitKey.current,
         ...(agent.data.connection.mode === 'connected'
           ? { adapter: 'http' as const, url: agent.data.connection.url }
           : {}),

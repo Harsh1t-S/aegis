@@ -166,6 +166,12 @@ def require_role(context: WorkspaceContext, *roles: str) -> None:
         raise HTTPException(403, "This action requires workspace administrator access")
 
 
+def forbid_viewer(context: WorkspaceContext, action: str) -> None:
+    """Read-only members may look at everything and change nothing."""
+    if context.role == "viewer":
+        raise HTTPException(403, f"Viewers cannot {action}")
+
+
 def scoped_get(db: Session, model, object_id: str, context: WorkspaceContext,
                detail: str | None = None):
     row = (

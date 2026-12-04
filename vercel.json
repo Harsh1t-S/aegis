@@ -3,5 +3,8 @@
   "functions": {
     "api/index.py": { "maxDuration": 60, "memory": 1024 }
   },
-  "regions": ["hnd1"]
+  "regions": ["hnd1"],
+  "crons": [
+    { "path": "/api/cron/maintenance", "schedule": "0 21 * * *" }
+  ]
 }

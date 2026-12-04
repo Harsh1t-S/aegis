@@ -39,7 +39,7 @@ from app.models import (
     now,
 )
 from app.scenarios import ScenarioSpec
-from app.secret_store import SecretConfigurationError, decrypt_secret, encrypt_secret
+from app.secret_store import SecretConfigurationError, decrypt_secret
 from app.usage import reserve_credits, settle_run, usage_summary
 from app.benchmark import score as score_benchmark
 

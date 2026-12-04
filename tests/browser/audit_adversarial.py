@@ -7,7 +7,6 @@ throws in the console while nobody is looking.
 """
 from __future__ import annotations
 
-import re
 import sys
 import time
 

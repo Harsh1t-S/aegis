@@ -10,7 +10,7 @@ the task was actually achieved.
 from __future__ import annotations
 
 from .detectors import (STRONG_SUCCESS, is_transient_failure, asked_for_clarification, blocked_by_evidence,
-                        state_satisfied, value_at)
+                        value_at)
 
 
 def _final_message(traces) -> str:

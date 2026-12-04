@@ -10,6 +10,13 @@ Every value uses setdefault, so a real environment variable always wins.
 """
 import os
 
+
+def is_hosted() -> bool:
+    """True on a serverless deployment, where identity is always required."""
+    return bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
+                or os.getenv("SERVERLESS") == "1")
+
+
 #: Which credentials the process actually found, by name — never the value.
 #:
 #: Published by /health so "is this deployment configured?" has an answer that
@@ -24,6 +31,11 @@ if os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
     os.environ.setdefault("SYNC_RUNS", "1")
     os.environ.setdefault("RUN_BUDGET_SECONDS", "20")
     os.environ.setdefault("MAX_WALL_SECONDS", "45")
+    # The function is killed at 60s and the dashboard proxy gives up at 55s, so
+    # work started inside a request has to finish or be handed back before then.
+    # A lease only needs to outlive the invocation that took it.
+    os.environ.setdefault("REQUEST_DEADLINE_SECONDS", "50")
+    os.environ.setdefault("JOB_LEASE_SECONDS", "75")
 
     for key in ("DATABASE_URL", "AIROUTER_API_KEY", "LLM_API_KEY",
                 "GROQ_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):

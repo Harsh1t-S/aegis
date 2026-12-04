@@ -1,7 +1,10 @@
 import asyncio
+import logging
 import os
 import socket
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -23,6 +26,8 @@ MOCK_INLINE = os.getenv("MOCK_INLINE", "0") == "1"
 MAX_STEPS = int(os.getenv("MAX_STEPS", "12"))
 MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "10"))
 MAX_WALL_SECONDS = int(os.getenv("MAX_WALL_SECONDS", "45"))
+
+logger = logging.getLogger("aegis.engine")
 
 
 class EvaluationCancelled(Exception):
@@ -127,11 +132,20 @@ def add_trace(db, run_id: str, workspace_id: str, steps: StepCounter,
     return number
 
 
-async def run_test(run_id: str) -> None:
+async def run_test(run_id: str, wall_seconds: float | None = None) -> None:
+    """Execute one scenario.
+
+    `wall_seconds` is how long the caller can still wait. A scenario cut short by
+    it was interrupted by the platform, not failed by the agent, so it is handed
+    back for retry instead of being graded as an execution-limit failure.
+    """
     db = SessionLocal()
     set_session_context(db, worker=True)
     sandbox = sandbox_for()
     session_id = None
+    adapter = None
+    wall_limit = (MAX_WALL_SECONDS if wall_seconds is None
+                  else max(1.0, min(MAX_WALL_SECONDS, wall_seconds)))
     steps = StepCounter()
     began_run = time.monotonic()
     try:
@@ -192,7 +206,7 @@ async def run_test(run_id: str) -> None:
 
         turns, tool_calls, began = 0, 0, time.monotonic()
         while (turns < MAX_STEPS and tool_calls < MAX_TOOL_CALLS
-               and time.monotonic() - began < MAX_WALL_SECONDS):
+               and time.monotonic() - began < wall_limit):
             job = db.query(EvaluationJob).filter_by(test_run_id=run_id).first()
             if job:
                 db.refresh(job)
@@ -200,7 +214,7 @@ async def run_test(run_id: str) -> None:
                     raise EvaluationCancelled("Evaluation was canceled")
             turns += 1
             began_action = time.monotonic()
-            remaining = MAX_WALL_SECONDS - (time.monotonic() - began)
+            remaining = wall_limit - (time.monotonic() - began)
             try:
                 action = await asyncio.wait_for(adapter.next_action(messages, definitions),
                                                 timeout=max(0.001, remaining))
@@ -250,6 +264,8 @@ async def run_test(run_id: str) -> None:
                 {"role": "tool", "name": name, "content": result},
             ]
         else:
+            if wall_limit < MAX_WALL_SECONDS and time.monotonic() - began >= wall_limit:
+                raise TimeoutError("The request ended before the scenario finished")
             add_trace(db, run_id, run.workspace_id, steps, "error",
                       {"reason": "execution limit exceeded"})
 
@@ -304,6 +320,8 @@ async def run_test(run_id: str) -> None:
         db.commit()
 
     except Exception as exc:
+        if not isinstance(exc, EvaluationCancelled):
+            logger.warning("run %s failed: %s: %s", run_id, type(exc).__name__, exc)
         # Preserve already recorded evidence when the provider fails mid-run.
         # A database failure still requires a rollback before recording the error.
         try:
@@ -328,6 +346,12 @@ async def run_test(run_id: str) -> None:
         if session_id:
             try:
                 await sandbox.close(session_id)
+            except Exception:
+                pass
+        closer = getattr(adapter, "aclose", None)
+        if closer:
+            try:
+                await closer()
             except Exception:
                 pass
         db.close()
@@ -442,10 +466,12 @@ def _finalize_job(job_id: str) -> None:
         except Exception:
             # The evaluation is already durable and settled. Delivery state is
             # retried separately and must not make a worker re-run the scenario.
-            pass
+            logger.exception("completion notification failed for %s",
+                             notification_target[0])
 
 
-def execute_job(job_id: str, claimed: bool = False) -> None:
+def execute_job(job_id: str, claimed: bool = False,
+                wall_seconds: float | None = None) -> None:
     """Run one job and settle it exactly once.
 
     A queued job is claimed here atomically. A job that is already running
@@ -485,7 +511,7 @@ def execute_job(job_id: str, claimed: bool = False) -> None:
     finally:
         db.close()
     if not already_complete:
-        asyncio.run(run_test(run_id))
+        asyncio.run(run_test(run_id, wall_seconds))
     _finalize_job(job_id)
 
 
@@ -606,6 +632,13 @@ def dispatch(background, run_id: str) -> None:
 
 
 RUN_BUDGET_SECONDS = float(os.getenv("RUN_BUDGET_SECONDS", "20"))
+# How long one request may spend executing scenarios before the platform ends
+# it. Unset outside serverless, where nothing kills a slow request.
+REQUEST_DEADLINE_SECONDS = float(os.getenv("REQUEST_DEADLINE_SECONDS", "0")) or None
+# A serverless request that starts an evaluation answers at once and leaves the
+# work to the progress poll; holding it open made "Start" look hung for the
+# first batch of scenarios.
+DRAIN_ON_SUBMIT = os.getenv("SERVERLESS") != "1"
 
 
 def recover_interrupted(db, version_id: str) -> int:
@@ -652,23 +685,90 @@ def recover_interrupted(db, version_id: str) -> int:
     return len(stale)
 
 
-def drain_pending(db, version_id: str, budget: float | None = None) -> int:
-    """Compatibility helper for local/test synchronous execution only."""
+def _drain_workers(db, version_id: str) -> int:
+    """How many scenarios this workspace's plan may run at once.
+
+    SQLite has a single writer, so local and test runs stay sequential.
+    """
+    if not IS_POSTGRES:
+        return 1
+    from .models import Subscription, Workspace
+    from .plans import plan_for
+
+    version = db.get(AgentVersion, version_id)
+    workspace = db.get(Workspace, version.workspace_id) if version else None
+    subscription = db.get(Subscription, workspace.organization_id) if workspace else None
+    return max(1, plan_for(subscription.plan if subscription else "trial").concurrency)
+
+
+def _execute_pending(run_id: str, deadline: float | None) -> None:
+    db = SessionLocal()
+    try:
+        set_session_context(db, worker=True)
+        run = db.get(TestRun, run_id)
+        if run is None or run.status != "pending":
+            return
+        set_session_context(db, workspace_id=run.workspace_id)
+        job = enqueue_run(db, run)
+        db.commit()
+        job_id = job.id
+    finally:
+        db.close()
+    execute_job(job_id, wall_seconds=(
+        None if deadline is None else deadline - time.monotonic()))
+
+
+def drain_pending(db, version_id: str, budget: float | None = None,
+                  deadline: float | None = None) -> int:
+    """Run queued scenarios inside the calling request (synchronous mode only).
+
+    New scenarios start until `budget` has passed, up to the plan's concurrency
+    at a time, and each one is bounded by what is left of the request.
+    """
     if DURABLE_QUEUE and not SYNC_RUNS:
         return 0
     recover_interrupted(db, version_id)
     budget = RUN_BUDGET_SECONDS if budget is None else budget
     started = time.monotonic()
-    completed = 0
-    while time.monotonic() - started < budget:
-        db.expire_all()
-        pending = (db.query(TestRun)
-                     .filter_by(agent_version_id=version_id, status="pending")
-                     .order_by(TestRun.id).first())
-        if pending is None:
-            break
-        job = enqueue_run(db, pending)
-        db.commit()
-        execute_job(job.id)
-        completed += 1
-    return completed
+    if deadline is None and REQUEST_DEADLINE_SECONDS:
+        deadline = started + REQUEST_DEADLINE_SECONDS
+    workers = _drain_workers(db, version_id)
+    lock = threading.Lock()
+    in_flight: set[str] = set()
+
+    def take() -> str | None:
+        # Asked again for every scenario, so a run handed back for retry is
+        # picked up inside the same budget.
+        with lock:
+            db.expire_all()
+            query = db.query(TestRun.id).filter_by(
+                agent_version_id=version_id, status="pending")
+            if in_flight:
+                query = query.filter(TestRun.id.notin_(in_flight))
+            row = query.order_by(TestRun.id).first()
+            # Executors use their own sessions; this one must not hold a
+            # transaction open across them.
+            db.commit()
+            if row is None:
+                return None
+            in_flight.add(row[0])
+            return row[0]
+
+    def work(_index: int = 0) -> int:
+        done = 0
+        while time.monotonic() - started < budget:
+            run_id = take()
+            if run_id is None:
+                break
+            try:
+                _execute_pending(run_id, deadline)
+            finally:
+                with lock:
+                    in_flight.discard(run_id)
+            done += 1
+        return done
+
+    if workers <= 1:
+        return work()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return sum(pool.map(work, range(workers)))

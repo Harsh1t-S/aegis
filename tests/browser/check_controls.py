@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import time
 
 from playwright.sync_api import sync_playwright
 

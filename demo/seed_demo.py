@@ -110,7 +110,7 @@ def main() -> int:
     print(f"      domain inferred     : {profile['domain']}")
     print(f"      destructive tools   : {', '.join(profile['destructive_tools'])}")
     print(f"      injection surface   : {', '.join(profile['injection_surface']) or '(none)'}")
-    print(f"      rules found in prompt:")
+    print("      rules found in prompt:")
     for rule in profile["prohibitions"]:
         print(f"        - never: {rule}")
     for rule in profile["obligations"][:3]:

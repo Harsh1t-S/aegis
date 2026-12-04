@@ -7,7 +7,7 @@ import secrets
 from datetime import timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,7 @@ from .tenancy import (
     audit,
     current_workspace,
     ensure_personal_workspace,
+    forbid_viewer,
     require_role,
 )
 from .usage import usage_summary
@@ -405,16 +406,20 @@ def create_invitation(
           {"email": email, "role": body.role})
     db.commit()
     app_url = os.getenv("APP_URL", "").rstrip("/")
+    invite_url = (f"{app_url}/accept-invite?token={token}" if app_url else
+                  f"/accept-invite?token={token}")
+    from .notifications import send_invitation_email
+
+    emailed = send_invitation_email(email, invite_url, context.workspace_name, body.role)
     return {
         "id": invitation.id,
         "email": email,
         "role": body.role,
         "expiresAt": invitation.expires_at.isoformat() + "Z",
-        # Until an email provider is configured, the owner can copy this one-time
-        # link. The raw token is never persisted.
-        "inviteUrl": f"{app_url}/accept-invite?token={token}" if app_url else
-                     f"/accept-invite?token={token}",
-        "delivery": "manual",
+        # The inviter always gets the one-time link as well, so an undelivered
+        # email is not a dead end. The raw token is never persisted.
+        "inviteUrl": invite_url,
+        "delivery": "email" if emailed else "manual",
     }
 
 
@@ -615,8 +620,7 @@ def review_finding(
     context: WorkspaceContext = Depends(current_workspace),
 ):
     from .models import TestRun
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot review findings")
+    forbid_viewer(context, "review findings")
     run = db.query(TestRun).filter_by(
         id=run_id, workspace_id=context.workspace_id).first()
     if not run:

@@ -22,7 +22,7 @@ export default function AgentDetail() {
   const { data: agent, error, loading, reload } = useResource(
     () => api.agent(id as string),
     [id],
-    { enabled: Boolean(id) },
+    { enabled: Boolean(id), cacheKey: `agent:${id}` },
   );
   const [startError, setStartError] = useState<string | undefined>();
   const [confirmingDelete, setConfirmingDelete] = useState(false);

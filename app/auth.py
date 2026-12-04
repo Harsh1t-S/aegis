@@ -4,8 +4,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import time
 from dataclasses import dataclass
-from datetime import datetime
 from functools import lru_cache
 
 import httpx
@@ -13,6 +13,7 @@ import jwt
 from fastapi import HTTPException, Request
 from jwt import PyJWKClient
 
+from . import is_hosted
 from .database import SessionLocal, set_session_context
 from .models import LOCAL_USER_ID, WorkspaceApiKey, now
 
@@ -27,11 +28,9 @@ class Principal:
 
 
 def auth_disabled() -> bool:
-    hosted = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
-                  or os.getenv("SERVERLESS") == "1")
     # A copied local .env must never turn a hosted deployment into a shared,
     # unauthenticated workspace. Hosted runtimes always require identity.
-    if hosted:
+    if is_hosted():
         return False
     explicit = os.getenv("AEGIS_AUTH_DISABLED")
     if explicit is not None:
@@ -53,7 +52,18 @@ def _jwk_client(url: str) -> PyJWKClient:
                        cache_keys=True, lifespan=600)
 
 
+# Verified shared-secret sessions, by token digest. Asking the identity
+# provider on every API request added a network round trip to each one; a
+# minute is far shorter than the token's own lifetime.
+_LEGACY_SESSIONS: dict[str, tuple[float, dict]] = {}
+_LEGACY_SESSION_TTL = 60.0
+
+
 def _verify_legacy_token(token: str, supabase_url: str) -> dict:
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    cached = _LEGACY_SESSIONS.get(digest)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
     publishable = (os.getenv("SUPABASE_PUBLISHABLE_KEY")
                    or os.getenv("SUPABASE_ANON_KEY", ""))
     if not publishable:
@@ -69,8 +79,12 @@ def _verify_legacy_token(token: str, supabase_url: str) -> dict:
     if response.status_code != 200:
         raise HTTPException(401, "Session is invalid or expired")
     user = response.json()
-    return {"sub": user.get("id"), "email": user.get("email", ""),
-            "role": "authenticated"}
+    claims = {"sub": user.get("id"), "email": user.get("email", ""),
+              "role": "authenticated"}
+    if len(_LEGACY_SESSIONS) > 2000:
+        _LEGACY_SESSIONS.clear()
+    _LEGACY_SESSIONS[digest] = (time.monotonic() + _LEGACY_SESSION_TTL, claims)
+    return claims
 
 
 def _verify_supabase_token(token: str) -> dict:

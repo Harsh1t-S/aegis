@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -14,11 +15,12 @@ from sqlalchemy.orm import Session
 
 from .database import get_db, set_session_context
 from .models import BillingWebhookEvent, Organization, Subscription, Workspace, now
-from .plans import PLANS, plan_for
+from .plans import PLANS, TRIAL_USED, plan_for
 from .tenancy import WorkspaceContext, audit, current_workspace, require_role
 from .usage import usage_summary
 
 router = APIRouter(prefix="/api", tags=["billing"])
+logger = logging.getLogger("aegis.billing")
 
 
 class CheckoutIn(BaseModel):
@@ -100,7 +102,12 @@ def _mark_checkout_pending(
     subscription.provider_customer_id = None
     subscription.provider_subscription_id = provider_id
     subscription.plan = "trial"
-    subscription.status = status
+    # Opening a checkout is not a payment. An organization whose owner already
+    # used the free trial keeps that status until a payment activates a plan;
+    # writing the provider's "created" here handed the trial credits back to
+    # anyone who opened the checkout and closed it.
+    if subscription.status != TRIAL_USED:
+        subscription.status = status
     subscription.current_period_start = None
     subscription.current_period_end = None
     subscription.cancel_at_period_end = False
@@ -153,10 +160,22 @@ def create_checkout(
         plan_id = _plan_ids()[body.plan]
         if (subscription.provider_subscription_id
                 and subscription.provider_subscription_id.startswith("sub_")
-                and subscription.status in {"created", "authenticated"}):
+                and subscription.status in {"created", "authenticated", TRIAL_USED}):
             pending = _razorpay_request(
                 "GET", f"subscriptions/{subscription.provider_subscription_id}")
-            if pending.get("plan_id") == plan_id:
+            resumable = pending.get("status", "created") in {"created", "authenticated"}
+            if resumable and pending.get("plan_id") != plan_id:
+                # The earlier checkout is being replaced. Left open it could still
+                # be paid, or be expired later and send an event for a plan this
+                # organization is no longer buying.
+                try:
+                    _razorpay_request(
+                        "POST",
+                        f"subscriptions/{subscription.provider_subscription_id}/cancel")
+                except HTTPException:
+                    logger.warning("could not cancel superseded subscription %s",
+                                   subscription.provider_subscription_id)
+            if resumable and pending.get("plan_id") == plan_id:
                 _mark_checkout_pending(
                     subscription,
                     subscription.provider_subscription_id,
@@ -396,6 +415,24 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
         organization_id = _organization_for_event(db, obj)
         if organization_id and event_type.startswith("subscription."):
             row = _subscription(db, organization_id)
+            status = obj.get("status") or event_type.removeprefix("subscription.")
+            status_map = {
+                "activated": "active", "charged": "active", "resumed": "active",
+                "pending": "past_due", "halted": "unpaid", "cancelled": "canceled",
+                "completed": "completed",
+            }
+            mapped = status_map.get(status, status)
+            if (row.provider_subscription_id and obj.get("id")
+                    and obj["id"] != row.provider_subscription_id
+                    and mapped != "active"):
+                # An abandoned earlier checkout carries the same organization in
+                # its notes. Its cancellation or expiry must not downgrade the
+                # subscription the organization is actually on. A payment on it
+                # still counts: the customer was charged.
+                receipt.status = "processed"
+                receipt.processed_at = now()
+                db.commit()
+                return {"received": True, "ignored": "superseded_subscription"}
             event_created_at = _timestamp(event.get("created_at"))
             if (event_created_at and row.provider_event_created_at
                     and event_created_at < row.provider_event_created_at):
@@ -409,13 +446,8 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
             row.current_period_start = _timestamp(obj.get("current_start"))
             row.current_period_end = _timestamp(obj.get("current_end"))
             row.cancel_at_period_end = bool(obj.get("cancel_at_cycle_end"))
-            status = obj.get("status") or event_type.removeprefix("subscription.")
-            status_map = {
-                "activated": "active", "charged": "active", "resumed": "active",
-                "pending": "past_due", "halted": "unpaid", "cancelled": "canceled",
-                "completed": "completed",
-            }
-            row.status = status_map.get(status, status)
+            if not (row.status == TRIAL_USED and mapped in {"created", "authenticated"}):
+                row.status = mapped
             row.plan = (_plan_from_subscription(obj)
                         if row.status not in {"canceled", "completed", "expired"}
                         else "trial")
@@ -430,6 +462,7 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
         db.commit()
     except Exception as exc:
         db.rollback()
+        logger.exception("razorpay webhook %s failed", event_id)
         receipt = db.get(BillingWebhookEvent, event_id)
         if receipt:
             receipt.status = "failed"

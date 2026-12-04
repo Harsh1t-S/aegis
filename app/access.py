@@ -4,11 +4,12 @@ import os
 
 from fastapi import Request
 
+from . import is_hosted
+
 
 def access_state(request: Request) -> dict:
     expected = os.getenv("AEGIS_ADMIN_KEY", "").strip()
-    required = bool(expected or os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
-                    or os.getenv("SERVERLESS") == "1" or os.getenv("AEGIS_REQUIRE_AUTH") == "1")
+    required = bool(expected or is_hosted() or os.getenv("AEGIS_REQUIRE_AUTH") == "1")
     scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
     authorized = not required or bool(expected and scheme.lower() == "bearer" and
                                       hmac.compare_digest(supplied.encode(), expected.encode()))

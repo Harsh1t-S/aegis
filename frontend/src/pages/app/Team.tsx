@@ -34,7 +34,9 @@ export default function Team() {
       setInviteUrl(new URL(result.inviteUrl, window.location.origin).toString());
       setEmail('');
       invitations.reload();
-      toast.success('Invitation created', 'Copy the one-time invitation link below.');
+      toast.success('Invitation created', result.delivery === 'email'
+        ? 'Emailed to the invitee. The one-time link below works too.'
+        : 'Copy the one-time invitation link below.');
     } catch (cause) {
       toast.error('Could not invite member', cause instanceof ApiError ? cause.message : 'Try again.');
     } finally {

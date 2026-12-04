@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
+import time
 from datetime import timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 
 from .database import SessionLocal, set_session_context
 from .models import (
@@ -22,6 +24,9 @@ from .models import (
     Workspace,
     now,
 )
+
+
+logger = logging.getLogger("aegis.maintenance")
 
 
 def operations_status() -> dict:
@@ -122,13 +127,24 @@ def retention(*, apply: bool = False) -> dict[str, int]:
                                 synchronize_session=False)
             if apply:
                 db.commit()
+        if not apply:
+            db.rollback()
+    finally:
+        db.close()
+    counts["reservations_expired"] = expire_reservations(apply=apply)
+    return counts
 
+
+def expire_reservations(*, apply: bool = False) -> int:
+    """Release credits still held by reservations that outlived their window."""
+    db = SessionLocal()
+    try:
+        set_session_context(db, worker=True)
         expired = db.query(UsageReservation).execution_options(
             include_all_workspaces=True).filter(
                 UsageReservation.status == "reserved",
                 UsageReservation.expires_at <= now(),
             ).all()
-        counts["reservations_expired"] = len(expired)
         if apply:
             for reservation in expired:
                 reservation.refunded_units += max(
@@ -139,11 +155,94 @@ def retention(*, apply: bool = False) -> dict[str, int]:
                 )
                 reservation.status = "expired"
             db.commit()
-        else:
-            db.rollback()
-        return counts
+        return len(expired)
     finally:
         db.close()
+
+
+def retry_notifications(limit: int | None = None) -> dict[str, int]:
+    """Send completion emails whose first attempt failed or was interrupted."""
+    from .notifications import send_evaluation_notification
+
+    db = SessionLocal()
+    try:
+        set_session_context(db, worker=True)
+        query = db.query(NotificationDelivery).execution_options(
+            include_all_workspaces=True).filter(
+                NotificationDelivery.status.in_(["queued", "sending", "failed"]),
+                NotificationDelivery.attempts < 3,
+            )
+        rows = query.limit(limit).all() if limit else query.all()
+        targets = [(row.evaluation_id, row.workspace_id) for row in rows]
+    finally:
+        db.close()
+    sent = sum(send_evaluation_notification(*target) for target in targets)
+    return {"eligible": len(targets), "sent": sent}
+
+
+def drain_stalled(deadline: float | None = None) -> dict[str, int]:
+    """Advance evaluations that nobody is polling.
+
+    A synchronous deployment executes scenarios inside the dashboard's progress
+    poll. Close the tab and the evaluation stops with its credits reserved, so
+    a scheduled call has to pick the work up.
+    """
+    from .engine import RUN_BUDGET_SECONDS, SYNC_RUNS, drain_pending
+
+    result = {"evaluations": 0, "scenarios": 0}
+    if not SYNC_RUNS:
+        return result
+    started = time.monotonic()
+    db = SessionLocal()
+    try:
+        set_session_context(db, worker=True)
+        stalled = (
+            db.query(TestRun.agent_version_id, TestRun.workspace_id)
+            .execution_options(include_all_workspaces=True)
+            .outerjoin(EvaluationJob, EvaluationJob.test_run_id == TestRun.id)
+            .filter(or_(
+                TestRun.status == "pending",
+                and_(EvaluationJob.status == "running",
+                     EvaluationJob.lease_until < now()),
+            ))
+            .distinct().all()
+        )
+    finally:
+        db.close()
+    for version_id, workspace_id in stalled:
+        budget = RUN_BUDGET_SECONDS - (time.monotonic() - started)
+        if budget <= 0:
+            break
+        db = SessionLocal()
+        try:
+            set_session_context(db, worker=True, workspace_id=workspace_id)
+            result["scenarios"] += drain_pending(db, version_id, budget, deadline)
+            result["evaluations"] += 1
+        finally:
+            db.close()
+    return result
+
+
+def scheduled_maintenance(deadline: float | None = None) -> dict:
+    """Everything a deployment without a resident worker needs done on a timer.
+
+    Retention is left out on purpose: it deletes customer evidence, and stays a
+    reviewed operator command.
+    """
+    result: dict = {}
+    steps = {
+        "drained": lambda: drain_stalled(deadline),
+        "reservationsExpired": lambda: expire_reservations(apply=True),
+        "notifications": lambda: retry_notifications(limit=5),
+        "status": operations_status,
+    }
+    for name, step in steps.items():
+        try:
+            result[name] = step()
+        except Exception as exc:  # noqa: BLE001 - one failed step must not hide the rest
+            logger.exception("scheduled maintenance step %s failed", name)
+            result[name] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    return result
 
 
 def main() -> None:
@@ -159,21 +258,7 @@ def main() -> None:
             raise SystemExit(1)
         return
     if args.command == "notifications":
-        from .notifications import send_evaluation_notification
-
-        db = SessionLocal()
-        try:
-            set_session_context(db, worker=True)
-            rows = db.query(NotificationDelivery).execution_options(
-                include_all_workspaces=True).filter(
-                    NotificationDelivery.status.in_(["queued", "sending", "failed"]),
-                    NotificationDelivery.attempts < 3,
-                ).all()
-            targets = [(row.evaluation_id, row.workspace_id) for row in rows]
-        finally:
-            db.close()
-        sent = sum(send_evaluation_notification(*target) for target in targets)
-        result = {"eligible": len(targets), "sent": sent}
+        result = retry_notifications()
     else:
         result = retention(apply=args.apply)
     mode = ("retry" if args.command == "notifications" else

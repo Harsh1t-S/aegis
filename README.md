@@ -4,7 +4,7 @@ Aegis is a private SaaS for release-testing AI agents that can take consequentia
 
 The product has two test paths:
 
-- **Prompt simulation** runs the supplied prompt and tools through a configured OpenAI-compatible model. The deterministic behavioral stand-in is free and is the default for a new workspace.
+- **Prompt simulation** runs the supplied prompt and tools through a configured OpenAI-compatible model, which is the default for a new workspace. The deterministic behavioral stand-in is free and needs no model.
 - **Connected agent** calls the customer's runner so its orchestration, retrieval and memory are part of the test. Aegis still executes tools in an isolated sandbox.
 
 ## SaaS architecture
@@ -32,7 +32,7 @@ Backend:
 
 ```bash
 python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt   # Windows
+.venv/Scripts/pip install -r requirements-dev.txt   # Windows
 copy .env.example .env
 .venv/Scripts/uvicorn app.main:app --env-file .env --reload
 ```
@@ -118,7 +118,7 @@ confirmation emails.
 
 ## Billing
 
-Plans are server-owned entitlements: scenario credits, concurrency, retention, members, workspaces, CI access and an estimated model-spend ceiling. Quota and a conservative provider-cost estimate are reserved atomically before scenarios are created and settled once per completed run. Failed or canceled runs refund their reserved unit. Workspace administrators can lower the plan spend ceiling to zero or another amount. Token counts and estimated provider cost remain visible in Billing alongside the simpler scenario-credit allowance.
+Plans are server-owned entitlements: scenario credits, concurrency, retention, members, workspaces, CI access and an estimated model-spend ceiling. Quota and a conservative provider-cost estimate are reserved atomically before scenarios are created and settled once per completed run. Failed or canceled runs refund their reserved unit. The trial is a one-time allowance of 60 scenario credits per organization; paid plans are metered over their billing period. Workspace administrators can lower the plan spend ceiling to zero or another amount. Token counts and estimated provider cost remain visible in Billing alongside the simpler scenario-credit allowance.
 
 Set `LLM_RESERVED_COST_PER_SCENARIO_USD=0` for self-hosted inference. For an external provider, configure the known conservative per-scenario amount or token rates. When all pricing variables are omitted, Aegis reserves $0.25 per scenario so an unpriced provider cannot bypass the cap.
 
@@ -157,8 +157,15 @@ Verify the sending domain before enabling customer delivery. The worker records 
 - Each version records a suite hash, evaluator versions, target model and actual serving model.
 - Release comparisons score only the exact paired scenario set. Coverage additions/removals are reported separately and an incompatible suite gets no score delta.
 - Target models are pinned by default. Fallbacks require an explicit experimental run.
-- Progress and trace `GET` requests never execute paid work. Workers claim jobs with leases and `SKIP LOCKED`, recover expired leases, bound retries, and settle usage idempotently.
+- With a durable worker, progress and trace `GET` requests never execute work. Workers claim jobs with leases and `SKIP LOCKED`, recover expired leases, bound retries, and settle usage idempotently.
+- A serverless deployment without a worker runs scenarios inside requests instead: the progress poll advances work that was already reserved when the evaluation was submitted, and a scheduled call finishes whatever nobody is watching (see below).
 - “Consistency” remains the compatibility key on the API, but the interface calls it **loop resistance**, which is what it actually measures. Aegis reports performance on the tested scenarios rather than universal safety.
+
+## Serverless deployment without a worker
+
+On Vercel the API has no resident process. Submitting an evaluation returns at once; each progress poll then runs queued scenarios for a bounded slice of the request, up to the plan's concurrency, and hands back any scenario the request could not finish.
+
+`vercel.json` schedules `GET /api/cron/maintenance` once a day. It finishes evaluations whose browser tab was closed, recovers interrupted runs, releases expired credit reservations and retries failed completion emails. Set `CRON_SECRET` in the API project; the route refuses every call until it is set, and Vercel sends it as the bearer token. A more frequent schedule needs a Vercel plan that allows it, or any external scheduler calling the same URL with the secret. Retention is deliberately not part of it: deleting evidence stays a reviewed operator command.
 
 ## Human-reviewed benchmark
 
@@ -196,6 +203,7 @@ The release gate is available at `GET /api/evaluations/{evaluation_id}/ci-gate`.
 ## Verification
 
 ```bash
+ruff check app tests demo scripts sdk api
 pytest -q
 cd frontend
 npm ci

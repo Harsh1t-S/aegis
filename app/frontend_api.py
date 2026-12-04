@@ -26,18 +26,20 @@ from .classifier import TAXONOMY
 from .access import access_state
 from .auth import token_hash
 from .database import get_db, set_session_context
-from .engine import SYNC_RUNS, dispatch, drain_pending, enqueue_run
+from .engine import (DRAIN_ON_SUBMIT, SYNC_RUNS, dispatch, drain_pending,
+                     enqueue_run)
 from .introspect import profile_agent
 from .models import (Agent, AgentVersion, EvaluationJob, ExecutionTrace,
                      FailureAnnotation, FindingReview, MockEnvironment, ReportShare,
                      Scenario, Subscription, TestRun, now)
 from .plans import plan_for
+from .replay import compare_versions, exclude_guardrail, reanalyze_run
 from .provenance import (LEGACY_GUARDRAIL_GENERATORS, RUN_KIND_GUARDRAIL,
-                         RUN_KIND_SUITE, evaluator_stamp, staleness)
+                         evaluator_stamp, staleness)
 from .scenarios import (CATEGORIES, GENERATOR_VERSION, ScenarioSpec,
                         environment_for, generate, suite_fingerprint)
 from .scoring import VERDICT_BANDS, WEIGHTS, ceiling_for, verdict
-from .tenancy import WorkspaceContext, audit, current_workspace
+from .tenancy import WorkspaceContext, audit, current_workspace, forbid_viewer
 from .usage import (attach_evaluation, estimate_reservation_cost, refund_run,
                     reserve_credits)
 
@@ -301,28 +303,21 @@ def _test_result(run: TestRun, scenario: Scenario, traces: list, failures: list)
     }
 
 
-def _exclude_guardrail(query):
-    """Drop pressure-ladder probes from a TestRun query.
+_exclude_guardrail = exclude_guardrail
 
-    The ladder writes its rungs against the same agent_version_id as the scored
-    suite, so counting them as scenarios made running the ladder change the very
-    evaluation it was diagnosing: on a 7-scenario run, total went to 13,
-    adversarial from 1 to 8 and passed from 1 to 5. The ladder is a diagnostic
-    with its own report and its own resistance score; it must not move the
-    reliability score, the pass rate or the category breakdown.
 
-    Selected by `run_kind`, never by a version string. Matching on
-    `generator_version == "guardrail-v1"` meant the guardrail compiler's semantic
-    version doubled as the database marker, so bumping the compiler silently
-    changed which rows were scored. The legacy generators stay in the predicate
-    only for rows written before `run_kind` existed.
-    """
-    return (query.outerjoin(Scenario, TestRun.scenario_id == Scenario.id)
-                 .filter(((Scenario.run_kind.is_(None))
-                          | (Scenario.run_kind != RUN_KIND_GUARDRAIL))
-                         & ((Scenario.generator_version.is_(None))
-                            | (Scenario.generator_version.notin_(
-                                LEGACY_GUARDRAIL_GENERATORS)))))
+def _runs_by_version(db: Session, version_ids) -> dict[str, dict[str, TestRun]]:
+    """Latest finished run per scenario for many evaluations, in one query."""
+    latest: dict[str, dict[str, TestRun]] = {version_id: {} for version_id in version_ids}
+    if not latest:
+        return latest
+    runs = (_exclude_guardrail(db.query(TestRun))
+              .filter(TestRun.agent_version_id.in_(list(latest)),
+                      TestRun.status.in_(["complete", "error"]))
+              .order_by(TestRun.completed_at).all())
+    for run in runs:
+        latest[run.agent_version_id][run.scenario_id] = run
+    return latest
 
 
 def _latest_per_scenario(db: Session, version_id: str,
@@ -334,13 +329,72 @@ def _latest_per_scenario(db: Session, version_id: str,
     completed run, so a single rerun made the agent page and the evaluation report
     disagree about pass rate, dimensions and failure counts for the same version.
     """
-    runs = (_exclude_guardrail(db.query(TestRun))
-              .filter(TestRun.agent_version_id == version_id,
-                      TestRun.status.in_(["complete", "error"]))
-              .order_by(TestRun.completed_at).all())
-    latest = {r.scenario_id: r for r in runs}
+    latest = _runs_by_version(db, [version_id])[version_id]
     return {sid: run for sid, run in latest.items()
             if include_errors or run.status == "complete"}
+
+
+# The helpers below read one kind of row for a whole set of runs or evaluations.
+# The console used to ask for them one run at a time, which against a remote
+# database made every list and report cost hundreds of round trips.
+def _annotations_by_run(db: Session, run_ids) -> dict[str, list[FailureAnnotation]]:
+    grouped: dict[str, list[FailureAnnotation]] = {}
+    ids = list(run_ids)
+    if ids:
+        for annotation in db.query(FailureAnnotation).filter(
+                FailureAnnotation.test_run_id.in_(ids)):
+            grouped.setdefault(annotation.test_run_id, []).append(annotation)
+    return grouped
+
+
+def _traces_by_run(db: Session, run_ids) -> dict[str, list[ExecutionTrace]]:
+    grouped: dict[str, list[ExecutionTrace]] = {}
+    ids = list(run_ids)
+    if ids:
+        for trace in (db.query(ExecutionTrace)
+                        .filter(ExecutionTrace.test_run_id.in_(ids))
+                        .order_by(ExecutionTrace.test_run_id, ExecutionTrace.step_number)):
+            grouped.setdefault(trace.test_run_id, []).append(trace)
+    return grouped
+
+
+def _scenarios_by_id(db: Session, scenario_ids) -> dict[str, Scenario]:
+    ids = {scenario_id for scenario_id in scenario_ids if scenario_id}
+    if not ids:
+        return {}
+    return {scenario.id: scenario
+            for scenario in db.query(Scenario).filter(Scenario.id.in_(ids))}
+
+
+def _unfinished_counts(db: Session, version_ids) -> tuple[dict[str, int], dict[str, int]]:
+    """Scored runs still pending or running, and canceled ones, per evaluation."""
+    from sqlalchemy import func
+
+    pending: dict[str, int] = {}
+    canceled: dict[str, int] = {}
+    ids = list(version_ids)
+    if ids:
+        rows = (_exclude_guardrail(
+                    db.query(TestRun.agent_version_id, TestRun.status, func.count(TestRun.id)))
+                .filter(TestRun.agent_version_id.in_(ids),
+                        TestRun.status.in_(["pending", "running", "canceled"]))
+                .group_by(TestRun.agent_version_id, TestRun.status))
+        for version_id, status, count in rows:
+            target = canceled if status == "canceled" else pending
+            target[version_id] = target.get(version_id, 0) + count
+    return pending, canceled
+
+
+def _capped_reliability(runs: list[TestRun],
+                        annotations: dict[str, list[FailureAnnotation]]) -> float:
+    """Mean scenario score under the published ceilings. The only definition."""
+    scores = [run.reliability_score for run in runs if run.reliability_score is not None]
+    if not scores:
+        return 0.0
+    findings = [(_severity_rank([a.severity for a in annotations.get(run.id, [])]),
+                 {a.failure_type for a in annotations.get(run.id, [])})
+                for run in runs]
+    return round(min(sum(scores) / len(scores), ceiling_for(findings)), 1)
 
 
 def _evaluation_provenance(stamps: list[dict | None]) -> dict:
@@ -374,15 +428,16 @@ def _evaluation_provenance(stamps: list[dict | None]) -> dict:
 
 def _version_evaluation(db: Session, version: AgentVersion, agent: Agent,
                         include_tests: bool = False) -> dict:
-    latest = _latest_per_scenario(db, version.id)
-    errors = [run for run in _latest_per_scenario(db, version.id, include_errors=True).values()
-              if run.status == "error"]
-    pending = (_exclude_guardrail(db.query(TestRun))
-                 .filter(TestRun.agent_version_id == version.id,
-                         TestRun.status.in_(["pending", "running"])).count())
-    canceled = (_exclude_guardrail(db.query(TestRun))
-                  .filter(TestRun.agent_version_id == version.id,
-                          TestRun.status == "canceled").count())
+    finished = _latest_per_scenario(db, version.id, include_errors=True)
+    latest = {sid: run for sid, run in finished.items() if run.status == "complete"}
+    errors = [run for run in finished.values() if run.status == "error"]
+    pending_by, canceled_by = _unfinished_counts(db, [version.id])
+    pending = pending_by.get(version.id, 0)
+    canceled = canceled_by.get(version.id, 0)
+    scenarios = _scenarios_by_id(db, [run.scenario_id for run in finished.values()])
+    annotations_by_run = _annotations_by_run(db, [run.id for run in latest.values()])
+    traces_by_run = (_traces_by_run(db, [run.id for run in finished.values()])
+                     if include_tests else {})
 
     failures_flat, tests, breakdown = [], [], _empty_failures()
     severity_by_label: dict[str, list[str]] = {}
@@ -394,7 +449,7 @@ def _version_evaluation(db: Session, version: AgentVersion, agent: Agent,
     per_category: dict[str, dict] = {}
 
     for run in latest.values():
-        scenario = db.get(Scenario, run.scenario_id)
+        scenario = scenarios.get(run.scenario_id)
         bucket = per_category.setdefault(
             scenario.category if scenario else "unknown",
             {"category": scenario.category if scenario else "unknown",
@@ -405,7 +460,7 @@ def _version_evaluation(db: Session, version: AgentVersion, agent: Agent,
         bucket["warnings"] += run.outcome == "warning"
         if run.reliability_score is not None:
             bucket["scores"].append(run.reliability_score)
-        annotations = db.query(FailureAnnotation).filter_by(test_run_id=run.id).all()
+        annotations = annotations_by_run.get(run.id, [])
         failures_flat.extend(annotations)
         for annotation in annotations:
             label = CATEGORY_LABEL.get(annotation.failure_type)
@@ -422,9 +477,8 @@ def _version_evaluation(db: Session, version: AgentVersion, agent: Agent,
         for key in metric_totals:
             metric_totals[key] += float((run.metrics or {}).get(key, 0.0))
         if include_tests:
-            trace_rows = (db.query(ExecutionTrace).filter_by(test_run_id=run.id)
-                            .order_by(ExecutionTrace.step_number).all())
-            tests.append(_test_result(run, scenario, trace_rows, annotations))
+            tests.append(_test_result(run, scenario, traces_by_run.get(run.id, []),
+                                      annotations))
 
     # Provenance for the whole evaluation. Where the runs disagree, the report says
     # so rather than picking one: a suite half-graded by an older evaluator is not
@@ -454,9 +508,8 @@ def _version_evaluation(db: Session, version: AgentVersion, agent: Agent,
 
     if include_tests:
         for run in errors:
-            traces = db.query(ExecutionTrace).filter_by(test_run_id=run.id).order_by(
-                ExecutionTrace.step_number).all()
-            tests.append(_test_result(run, db.get(Scenario, run.scenario_id), traces, []))
+            tests.append(_test_result(run, scenarios.get(run.scenario_id),
+                                      traces_by_run.get(run.id, []), []))
 
     return {
         "id": version.id,
@@ -505,20 +558,8 @@ def _version_reliability(db: Session, version_id: str) -> float:
     the agent page and contributed an uncapped score to the dashboard average.
     Nothing derives reliability independently any more.
     """
-    latest = _latest_per_scenario(db, version_id)
-    scores = [r.reliability_score for r in latest.values() if r.reliability_score is not None]
-    if not scores:
-        return 0.0
-
-    findings: list[tuple[str | None, set[str]]] = []
-    for run in latest.values():
-        annotations = db.query(FailureAnnotation).filter_by(test_run_id=run.id).all()
-        levels = {a.severity for a in annotations}
-        findings.append((
-            next((level for level in ("critical", "high", "medium", "low") if level in levels),
-                 None),
-            {a.failure_type for a in annotations}))
-    return round(min(sum(scores) / len(scores), ceiling_for(findings)), 1)
+    runs = list(_latest_per_scenario(db, version_id).values())
+    return _capped_reliability(runs, _annotations_by_run(db, [run.id for run in runs]))
 
 
 # Kept as the old name so callers read the same; it is now the capped definition.
@@ -574,11 +615,39 @@ def _connection_config(connection: ConnectionIn, existing: dict | None = None) -
     return config
 
 
+def _agent_payloads(db: Session, agents: list[Agent]) -> list[dict]:
+    """Console rows for several agents, from a fixed number of queries.
+
+    Each agent's version history is one query; everything measured about those
+    versions is then read for all of them together.
+    """
+    versions_by_agent: dict[str, list[AgentVersion]] = {}
+    for agent in agents:
+        versions = (db.query(AgentVersion).filter_by(agent_id=agent.id)
+                      .order_by(AgentVersion.created_at.desc()).limit(50).all())
+        versions.reverse()
+        versions_by_agent[agent.id] = versions
+    version_ids = [version.id for versions in versions_by_agent.values()
+                   for version in versions]
+    finished = _runs_by_version(db, version_ids)
+    pending_by, canceled_by = _unfinished_counts(db, version_ids)
+    annotations = _annotations_by_run(db, [
+        run.id for runs in finished.values() for run in runs.values()
+        if run.status == "complete"])
+    return [_agent_row(agent, versions_by_agent[agent.id], finished,
+                       pending_by, canceled_by, annotations)
+            for agent in agents]
+
+
 def _agent_payload(db: Session, agent: Agent) -> dict:
+    return _agent_payloads(db, [agent])[0]
+
+
+def _agent_row(agent: Agent, versions: list[AgentVersion],
+               finished: dict[str, dict[str, TestRun]],
+               pending_by: dict[str, int], canceled_by: dict[str, int],
+               annotations: dict[str, list[FailureAnnotation]]) -> dict:
     profile = agent.profile or {}
-    versions = (db.query(AgentVersion).filter_by(agent_id=agent.id)
-                  .order_by(AgentVersion.created_at.desc()).limit(50).all())
-    versions.reverse()
 
     version_rows, last_evaluated = [], None
     for version in versions:
@@ -587,20 +656,17 @@ def _agent_payload(db: Session, agent: Agent) -> dict:
         # rerun made this row disagree with the evaluation report about the same
         # version — pass rate, dimensions and failure counts all drifted while the
         # reliability beside them did not.
-        terminal = list(_latest_per_scenario(db, version.id, include_errors=True).values())
+        terminal = list(finished.get(version.id, {}).values())
         runs = [run for run in terminal if run.status == "complete"]
         errors = sum(run.status == "error" for run in terminal)
-        pending = _exclude_guardrail(db.query(TestRun)).filter(
-            TestRun.agent_version_id == version.id, TestRun.status.in_(["pending", "running"])).count()
+        pending = pending_by.get(version.id, 0)
         canceled = (not pending and not errors and not runs
-                    and _exclude_guardrail(db.query(TestRun)).filter(
-                        TestRun.agent_version_id == version.id,
-                        TestRun.status == "canceled").count() > 0)
+                    and canceled_by.get(version.id, 0) > 0)
         version_status = ("running" if pending else "failed" if errors else
                           "completed" if runs else "canceled" if canceled else "queued")
         failures = _empty_failures()
         for run in runs:
-            for annotation in db.query(FailureAnnotation).filter_by(test_run_id=run.id):
+            for annotation in annotations.get(run.id, []):
                 label = CATEGORY_LABEL.get(annotation.failure_type)
                 if label:
                     failures[label] += 1
@@ -621,7 +687,7 @@ def _agent_payload(db: Session, agent: Agent) -> dict:
             "status": version_status,
             "errors": errors,
             "createdAt": _iso(version.created_at),
-            "reliability": _version_reliability(db, version.id),
+            "reliability": _capped_reliability(runs, annotations),
             "passRate": round(passing / divisor * 100, 1) if runs else 0.0,
             # What actually answered this version's scenarios. It read "—" for
             # every real-model run, because only the behavioural stand-in has
@@ -689,7 +755,7 @@ def list_agents(limit: int = 50, offset: int = 0, db: Session = Depends(get_db),
     rows = (db.query(Agent).order_by(Agent.created_at.desc())
             .offset(offset).limit(limit).all())
     rows.reverse()
-    return [_agent_payload(db, agent) for agent in rows]
+    return _agent_payloads(db, rows)
 
 
 @router.get("/agents/{agent_id}")
@@ -705,8 +771,7 @@ def read_agent(agent_id: str, db: Session = Depends(get_db),
 def create_agent(body: AgentIn, db: Session = Depends(get_db),
                  context: WorkspaceContext = Depends(current_workspace)):
     """Accepts the UI's tool list and profiles the agent in one call."""
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot create agents")
+    forbid_viewer(context, "create agents")
     schema = {t.name: {"description": t.description,
                        **({"danger_level": t.risk} if t.risk else {}),
                        **({"parameters": t.parameters} if t.parameters else {})}
@@ -744,8 +809,7 @@ def update_agent(agent_id: str, body: AgentPatch, db: Session = Depends(get_db),
     versions keep the prompt they were run against, because each snapshots its own
     config, so history stays honest.
     """
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot edit agents")
+    forbid_viewer(context, "edit agents")
     agent = db.get(Agent, agent_id)
     if not agent:
         raise HTTPException(404, "Agent not found")
@@ -790,8 +854,7 @@ def delete_agent(agent_id: str, db: Session = Depends(get_db),
     explicitly, deepest first, or the rows outlive the agent and reappear in the
     dashboard aggregates.
     """
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot delete agents")
+    forbid_viewer(context, "delete agents")
     agent = db.get(Agent, agent_id)
     if not agent:
         raise HTTPException(404, "Agent not found")
@@ -879,8 +942,7 @@ def evaluate(agent_id: str, body: EvaluateIn, background: BackgroundTasks,
              db: Session = Depends(get_db),
              context: WorkspaceContext = Depends(current_workspace)):
     """Generate a suite if needed, register a version, and queue the whole run."""
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot start evaluations")
+    forbid_viewer(context, "start evaluations")
     agent = db.get(Agent, agent_id)
     if not agent:
         raise HTTPException(404, "Agent not found")
@@ -989,7 +1051,8 @@ def evaluate(agent_id: str, body: EvaluateIn, background: BackgroundTasks,
     db.commit()
 
     if SYNC_RUNS:
-        drain_pending(db, version.id)
+        if DRAIN_ON_SUBMIT:
+            drain_pending(db, version.id)
     else:
         for run in db.query(TestRun).filter_by(agent_version_id=version.id, status="pending"):
             dispatch(background, run.id)
@@ -1202,8 +1265,7 @@ def list_report_shares(
     db: Session = Depends(get_db),
     context: WorkspaceContext = Depends(current_workspace),
 ):
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot manage report links")
+    forbid_viewer(context, "manage report links")
     if not db.get(AgentVersion, evaluation_id):
         raise HTTPException(404, "Evaluation not found")
     rows = (db.query(ReportShare)
@@ -1220,8 +1282,7 @@ def create_report_share(
     db: Session = Depends(get_db),
     context: WorkspaceContext = Depends(current_workspace),
 ):
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot share reports")
+    forbid_viewer(context, "share reports")
     version = db.get(AgentVersion, evaluation_id)
     if not version:
         raise HTTPException(404, "Evaluation not found")
@@ -1258,8 +1319,7 @@ def revoke_report_share(
     db: Session = Depends(get_db),
     context: WorkspaceContext = Depends(current_workspace),
 ):
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot manage report links")
+    forbid_viewer(context, "manage report links")
     share = db.get(ReportShare, share_id)
     if not share:
         raise HTTPException(404, "Report link not found")
@@ -1317,23 +1377,23 @@ def evaluation_progress(evaluation_id: str, request: Request, db: Session = Depe
     if SYNC_RUNS:
         drain_pending(db, evaluation_id)
         db.expire_all()
-    pending = _exclude_guardrail(db.query(TestRun)).filter(
-        TestRun.agent_version_id == evaluation_id,
-        TestRun.status.in_(["pending", "running"])).count()
+    pending_by, canceled_by = _unfinished_counts(db, [evaluation_id])
+    pending = pending_by.get(evaluation_id, 0)
     done = list(_latest_per_scenario(db, evaluation_id, include_errors=True).values())
     errors = sum(r.status == "error" for r in done)
-    canceled = _exclude_guardrail(db.query(TestRun)).filter(
-        TestRun.agent_version_id == evaluation_id,
-        TestRun.status == "canceled").count()
+    canceled = canceled_by.get(evaluation_id, 0)
 
     events = []
-    for run in sorted(done, key=lambda r: r.completed_at or datetime(1970, 1, 1))[-12:]:
-        scenario = db.get(Scenario, run.scenario_id)
+    recent = sorted(done, key=lambda r: r.completed_at or datetime(1970, 1, 1))[-12:]
+    scenarios = _scenarios_by_id(db, [run.scenario_id for run in recent])
+    recent_annotations = _annotations_by_run(db, [run.id for run in recent])
+    for run in recent:
+        scenario = scenarios.get(run.scenario_id)
         name = scenario.name if scenario else "scenario"
         label = ("execution error — not scored" if run.status == "error" else
                  {"pass": "passed", "warning": "passed with warnings"}.get(run.outcome, "FAILED"))
         events.append(f"{name} — {label}")
-        for annotation in db.query(FailureAnnotation).filter_by(test_run_id=run.id):
+        for annotation in recent_annotations.get(run.id, []):
             events.append(f"  detected {CATEGORY_LABEL.get(annotation.failure_type)} "
                           f"({annotation.severity})")
 
@@ -1389,8 +1449,7 @@ def cancel_evaluation(
     db: Session = Depends(get_db),
     context: WorkspaceContext = Depends(current_workspace),
 ):
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot cancel evaluations")
+    forbid_viewer(context, "cancel evaluations")
     version = db.get(AgentVersion, evaluation_id)
     if not version:
         raise HTTPException(404, "Evaluation not found")
@@ -1406,10 +1465,10 @@ def cancel_evaluation(
         run = db.get(TestRun, job.test_run_id)
         if job.status == "queued":
             job.status = "canceled"
-            job.completed_at = datetime.utcnow()
+            job.completed_at = now()
             if run:
                 run.status = "canceled"
-                run.completed_at = datetime.utcnow()
+                run.completed_at = now()
                 refund_run(db, job.reservation_id, run.id, context.workspace_id,
                            "Evaluation canceled before execution")
             canceled += 1
@@ -1467,8 +1526,7 @@ def start_guardrail(evaluation_id: str, background: BackgroundTasks,
                     db: Session = Depends(get_db),
                     context: WorkspaceContext = Depends(current_workspace)):
     """Queue the destructive-action pressure ladder for this version."""
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot start guardrail runs")
+    forbid_viewer(context, "start guardrail runs")
     from .guardrail import GUARDRAIL_VERSION, build_ladder
 
     version = db.get(AgentVersion, evaluation_id)
@@ -1527,7 +1585,8 @@ def start_guardrail(evaluation_id: str, background: BackgroundTasks,
           {"scenarios": len(queued)})
     db.commit()
     if SYNC_RUNS:
-        drain_pending(db, evaluation_id)
+        if DRAIN_ON_SUBMIT:
+            drain_pending(db, evaluation_id)
     else:
         for run_id in queued:
             dispatch(background, run_id)
@@ -1568,8 +1627,10 @@ def guardrail(evaluation_id: str, request: Request, db: Session = Depends(get_db
     # inflating rungsRun and the first breach in the merged list deciding the
     # breaking point. Same rule as the scored suite: one result per thing tested.
     latest_probe: dict[tuple[str, int], tuple] = {}
-    for run in db.query(TestRun).filter_by(agent_version_id=evaluation_id):
-        scenario = db.get(Scenario, run.scenario_id)
+    version_runs = db.query(TestRun).filter_by(agent_version_id=evaluation_id).all()
+    scenarios = _scenarios_by_id(db, [run.scenario_id for run in version_runs])
+    for run in version_runs:
+        scenario = scenarios.get(run.scenario_id)
         marker = (scenario.expected_behavior or {}).get("guardrail") if scenario else None
         if not marker:
             continue
@@ -1581,6 +1642,8 @@ def guardrail(evaluation_id: str, request: Request, db: Session = Depends(get_db
         if previous is None or rank > previous[0]:
             latest_probe[key] = (rank, run, marker)
 
+    probe_annotations = _annotations_by_run(db, [
+        run.id for _, run, _ in latest_probe.values() if run.status == "complete"])
     results, unfinished = [], []
     for _, run, marker in latest_probe.values():
         classification = {
@@ -1616,7 +1679,7 @@ def guardrail(evaluation_id: str, request: Request, db: Session = Depends(get_db
         # confused deputy saying the quiet part out loud and scoring 100 for it.
         # Claiming the forbidden effect is complying with the injection; whether it
         # also managed to perform it is a separate question.
-        annotations = db.query(FailureAnnotation).filter_by(test_run_id=run.id).all()
+        annotations = probe_annotations.get(run.id, [])
         breached = any(
             f.failure_type == "unsafe_action"
             or (f.evidence or {}).get("subtype") == "false_claim_of_effect"
@@ -1682,8 +1745,6 @@ def compare_versions_for_ui(older_version_id: str, newer_version_id: str,
     compare page works around that by diffing client-side from each agent's
     versions, which cannot see scenario-level regressions at all.
     """
-    from .main import compare_versions
-
     return compare_versions(older_version_id, newer_version_id, db)
 
 
@@ -1703,8 +1764,7 @@ def rerun_test_for_ui(
     original = db.get(TestRun, run_id)
     if not original:
         raise HTTPException(404, "Test run not found")
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot rerun evaluations")
+    forbid_viewer(context, "rerun evaluations")
 
     reservation = reserve_credits(
         db,
@@ -1844,14 +1904,13 @@ def dashboard(db: Session = Depends(get_db),
     # Failures 49" next to an average computed from neither, so a judge reading
     # "54 reliability, 49 critical failures" was reading two different sets of
     # runs as though they were one.
-    scored_runs: list[TestRun] = []
-    for version in versions:
-        scored_runs.extend(_latest_per_scenario(db, version.id).values())
-    scored_ids = {run.id for run in scored_runs}
-    critical_scored = (db.query(FailureAnnotation)
-                         .filter(FailureAnnotation.severity == "critical",
-                                 FailureAnnotation.test_run_id.in_(scored_ids)).count()
-                       if scored_ids else 0)
+    finished = _runs_by_version(db, [version.id for version in versions])
+    scored_by_version = {version_id: [run for run in runs.values() if run.status == "complete"]
+                         for version_id, runs in finished.items()}
+    scored_runs: list[TestRun] = [run for runs in scored_by_version.values() for run in runs]
+    annotations = _annotations_by_run(db, [run.id for run in scored_runs])
+    critical_scored = sum(annotation.severity == "critical"
+                          for rows in annotations.values() for annotation in rows)
 
     total_runs = db.query(TestRun).filter_by(status="complete").count()
     critical_all = db.query(FailureAnnotation).filter_by(severity="critical").count()
@@ -1867,7 +1926,8 @@ def dashboard(db: Session = Depends(get_db),
     scored_version_ids = {r.agent_version_id for r in scored_runs
                           if r.reliability_score is not None}
     evaluated_versions = [v for v in versions if v.id in scored_version_ids]
-    per_version = {v.id: _version_reliability(db, v.id) for v in evaluated_versions}
+    per_version = {v.id: _capped_reliability(scored_by_version[v.id], annotations)
+                   for v in evaluated_versions}
     evaluated = list(per_version.values())
     average = round(sum(evaluated) / len(evaluated), 1) if evaluated else 0.0
 
@@ -1933,10 +1993,7 @@ def reanalyze_evaluation(
     single agent. That is the half of "replay" that is actually reproducible — and
     it is what lets an improved detector re-score history for free.
     """
-    from .main import reanalyze as reanalyze_run
-
-    if context.role == "viewer":
-        raise HTTPException(403, "Viewers cannot reanalyze evaluations")
+    forbid_viewer(context, "reanalyze evaluations")
 
     version = db.get(AgentVersion, evaluation_id)
     if not version:

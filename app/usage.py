@@ -67,12 +67,17 @@ def usage_summary(db: Session, workspace_id: str, organization_id: str) -> dict:
     )
     plan = plan_for(subscription.plan if paid_plan_active else "trial")
     period_start, period_end = _period(subscription)
+    # The trial is a one-time allowance. Metering it per calendar month made it a
+    # free tier that refilled forever, and gave an expired paid plan sixty free
+    # scenarios every month. Paid plans are metered over their own period.
+    usage_start, usage_end = ((datetime(1970, 1, 1), datetime(9999, 1, 1))
+                              if plan.key == "trial" else (period_start, period_end))
     # Credits and the plan's spend cap belong to the organization. Counting them
     # per workspace gave a five-workspace Team plan five times what it paid for.
     organization_workspaces = select(Workspace.id).where(
         Workspace.organization_id == organization_id)
     used, reserved, estimated_cost, reserved_cost = _consumption(
-        db, organization_workspaces, period_start, period_end)
+        db, organization_workspaces, usage_start, usage_end)
     trial_spent = bool(subscription and subscription.status == TRIAL_USED)
     included = 0 if trial_spent else plan.monthly_scenario_credits
     plan_cap = 0.0 if trial_spent else float(plan.monthly_model_spend_cap_usd)
@@ -89,7 +94,7 @@ def usage_summary(db: Session, workspace_id: str, organization_id: str) -> dict:
         # A workspace can hold its own share of the spend under a tighter cap.
         spend_cap = min(max(configured_cap, 0.0), plan_cap)
         _, _, workspace_cost, workspace_reserved_cost = _consumption(
-            db, [workspace_id], period_start, period_end)
+            db, [workspace_id], usage_start, usage_end)
         spend_remaining = min(
             spend_remaining,
             max(spend_cap - workspace_cost - workspace_reserved_cost, 0.0))

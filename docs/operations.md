@@ -23,6 +23,10 @@ database migration by hand during an incident. Keep schema changes backward
 compatible, restore into a new database when data recovery is required, and point
 the application at it only after validation.
 
+## Deployment without a worker
+
+When no worker host is running, the API executes scenarios inside requests and `GET /api/cron/maintenance` (scheduled in `vercel.json`, authenticated by `CRON_SECRET`) does the periodic work: it drains evaluations nobody is polling, recovers expired leases, releases expired reservations and retries notifications. Its JSON response includes the same health signals as the status command below, so a failed or unhealthy run is visible in the platform's cron logs. Retention is not run by it.
+
 ## Queue and delivery monitoring
 
 Run this from the worker environment every minute:
